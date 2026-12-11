@@ -58,7 +58,8 @@ const DEFAULT_STALE_DAYS = 5;
 const MAX_RESULTS_PER_SIGNAL = 50;
 
 /** Issue fields we need for display. Asking for fewer fields = faster responses. */
-const ISSUE_FIELDS = ["summary", "status", "assignee", "priority", "updated", "duedate"];
+// "issuelinks" lets us see which issues block a blocked issue (for "Next step").
+const ISSUE_FIELDS = ["summary", "status", "assignee", "priority", "updated", "duedate", "issuelinks"];
 
 /**
  * The "signals" the radar looks for. Each signal is a JQL fragment that is
@@ -187,7 +188,111 @@ const runRadar = async (projectKey, staleDays) => {
     (a, b) => b.signals.length - a.signals.length
   );
 
+  // Enrich blocked issues with details about their blockers, so we can tell
+  // the team exactly who to talk to. This is best-effort: if it fails, the
+  // radar still shows, just without blocker details.
+  try {
+    await attachBlockers(rows);
+  } catch (e) {
+    errors.push(`Blocker details: ${e.message}`);
+  }
+
   return { signals, counts, rows, errors };
+};
+
+/**
+ * Find the open issues that block each flagged issue.
+ *
+ * In Jira, if issue A "is blocked by" issue B, then A's `issuelinks` field
+ * contains a link whose type.inward is "is blocked by" and whose
+ * `inwardIssue` is B. The embedded issue B only has summary/status, not the
+ * assignee, so we fetch all blockers' assignees in ONE extra search.
+ *
+ * Mutates each row by adding `row.blockers` (an array, possibly empty).
+ */
+const attachBlockers = async (rows) => {
+  const blockerKeys = new Set();
+  rows.forEach((row) => {
+    row.blockers = (row.issue.fields.issuelinks || [])
+      .filter((link) => link.inwardIssue && link.type && link.type.inward === "is blocked by")
+      .map((link) => link.inwardIssue)
+      // Ignore blockers that are already Done: they no longer block anything.
+      .filter((b) => !(b.fields && b.fields.status && b.fields.status.statusCategory &&
+        b.fields.status.statusCategory.key === "done"));
+    row.blockers.forEach((b) => blockerKeys.add(b.key));
+  });
+
+  if (blockerKeys.size === 0) return;
+
+  const blockerIssues = await searchIssues(`key in (${Array.from(blockerKeys).join(",")})`);
+  const byKey = new Map(blockerIssues.map((i) => [i.key, i]));
+
+  rows.forEach((row) => {
+    row.blockers = row.blockers.map((b) => {
+      const full = byKey.get(b.key) || b;
+      return {
+        key: b.key,
+        summary: full.fields.summary,
+        status: full.fields.status ? full.fields.status.name : "Unknown",
+        assignee: full.fields.assignee ? full.fields.assignee.displayName : null,
+      };
+    });
+  });
+};
+
+/**
+ * Turn the signals an issue matched into concrete, human "next step" advice.
+ * This is the "context at the right moment" part: not only WHAT is wrong,
+ * but WHAT TO DO and WHO TO TALK TO.
+ *
+ * @returns {string[]} one suggestion per matched signal, most urgent first
+ */
+const buildNextSteps = (row) => {
+  const { issue, signals: hits } = row;
+  const owner = issue.fields.assignee ? issue.fields.assignee.displayName : null;
+  const steps = [];
+
+  hits.forEach((signal) => {
+    switch (signal.key) {
+      case "blocked":
+        if (row.blockers && row.blockers.length > 0) {
+          row.blockers.forEach((b) => {
+            steps.push(
+              b.assignee
+                ? `Unblock first: ${b.key} "${b.summary}" is ${b.status}. Ask ${b.assignee} for an ETA.`
+                : `Unblock first: ${b.key} "${b.summary}" is ${b.status} and has no owner. Assign it.`
+            );
+          });
+        } else {
+          steps.push("Check the linked blocker and agree who resolves it.");
+        }
+        break;
+      case "overdue": {
+        const lateDays = Math.floor((Date.now() - new Date(issue.fields.duedate).getTime()) / 86400000);
+        const late = lateDays <= 1 ? "1 day" : `${lateDays} days`;
+        steps.push(
+          owner
+            ? `${late} late. Agree a new date or cut scope with ${owner}.`
+            : `${late} late and unassigned. Pick an owner and a realistic new date.`
+        );
+        break;
+      }
+      case "stale":
+        steps.push(
+          owner
+            ? `Check in with ${owner}: last update was ${daysAgo(issue.fields.updated)}.`
+            : `Nobody is driving this. Assign it or move it back to To Do.`
+        );
+        break;
+      case "orphan":
+        steps.push(`Assign an owner today: open ${issue.key} and set the assignee.`);
+        break;
+      default:
+        break;
+    }
+  });
+
+  return steps;
 };
 
 /* -------------------------------------------------------------------------- */
@@ -310,10 +415,13 @@ const Radar = ({ config, siteUrl }) => {
       { key: "issue", content: "Issue" },
       { key: "why", content: "Why it needs attention" },
       { key: "owner", content: "Owner" },
+      { key: "next", content: "Suggested next step" },
       { key: "updated", content: "Last update" },
     ],
   };
-  const tableRows = rows.map(({ issue, signals: hits }) => ({
+  const tableRows = rows.map((row) => {
+    const { issue, signals: hits } = row;
+    return {
     key: issue.key,
     cells: [
       {
@@ -344,15 +452,26 @@ const Radar = ({ config, siteUrl }) => {
         key: "owner",
         content: <Text>{issue.fields.assignee ? issue.fields.assignee.displayName : "Unassigned"}</Text>,
       },
+      {
+        key: "next",
+        content: (
+          <Stack space="space.050">
+            {buildNextSteps(row).map((step) => (
+              <Text key={step}>→ {step}</Text>
+            ))}
+          </Stack>
+        ),
+      },
       { key: "updated", content: <Text>{daysAgo(issue.fields.updated)}</Text> },
     ],
-  }));
+  };
+  });
 
   return (
     <Stack space="space.200">
       <Inline spread="space-between" alignBlock="center">
         <Heading size="small">
-          {rows.length} issue{rows.length === 1 ? "" : "s"} need attention in {config.projectKey}
+          {rows.length === 1 ? "1 issue needs" : `${rows.length} issues need`} attention in {config.projectKey}
         </Heading>
         <Button appearance="subtle" onClick={() => setRefreshToken((n) => n + 1)}>
           Refresh
