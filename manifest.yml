@@ -1,0 +1,25 @@
+modules:
+  jira:dashboardGadget:
+    # Key kept unchanged so existing gadget instances on dashboards keep working.
+    - key: hangaozu-app-dashboard-gadget-ui-kit-2-hello-world-gadget
+      title: Hangaozu Context Radar
+      description: Surfaces blocked, overdue, stale and unowned work in a project, with the reason each issue needs attention.
+      thumbnail: https://developer.atlassian.com/platform/forge/images/icons/issue-panel-icon.svg
+      resource: main-resource
+      render: native
+      edit:
+        resource: main-resource
+        render: native
+resources:
+  - key: main-resource
+    path: src/frontend/index.jsx
+permissions:
+  scopes:
+    # Read-only access to projects and issues (used by requestJira, as the user).
+    - read:jira-work
+app:
+  runtime:
+    name: nodejs24.x
+    memoryMB: 256
+    architecture: arm64
+  id: ari:cloud:ecosystem::app/29e561e0-ffbe-43f9-af75-15fc96751307
