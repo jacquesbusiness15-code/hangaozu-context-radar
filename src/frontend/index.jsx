@@ -22,6 +22,7 @@
  */
 import React, { useEffect, useState } from "react";
 import ForgeReconciler, {
+  Badge,
   Box,
   Button,
   EmptyState,
@@ -246,6 +247,10 @@ const attachBlockers = async (rows) => {
         key: b.key,
         summary: full.fields.summary,
         status: full.fields.status ? full.fields.status.name : "Unknown",
+        // Status category key ("new", "indeterminate", "done") drives the colour.
+        statusCategory: full.fields.status && full.fields.status.statusCategory
+          ? full.fields.status.statusCategory.key
+          : "new",
         assignee: full.fields.assignee ? full.fields.assignee.displayName : null,
       };
     });
@@ -255,9 +260,6 @@ const attachBlockers = async (rows) => {
 /** Whole days between an ISO date and now (never negative). */
 const daysSince = (isoDate) =>
   Math.max(0, Math.floor((Date.now() - new Date(isoDate).getTime()) / 86400000));
-
-/** "1 day" / "5 days" */
-const plural = (n, word) => `${n} ${word}${n === 1 ? "" : "s"}`;
 
 /** "Nov 12" style short date. */
 const shortDate = (isoDate) =>
@@ -269,15 +271,25 @@ const shortDate = (isoDate) =>
  * but the exact facts (which issue blocks it, how many days late...) and
  * WHAT TO DO / WHO TO TALK TO.
  *
- * Text is returned as "parts": plain strings, or { bold: "..." } for the
- * specific values that should stand out. The UI renders bold parts with
- * <Strong>, so the important facts are easy to spot.
+ * Text is returned as a list of "parts". A part is either plain text, or an
+ * object describing a specific value, which <RichText> highlights so the
+ * important facts jump out:
+ *   { issueKey: "DEMO-5" }                 -> bold link to the issue
+ *   { status: "To Do", category: "new" }   -> coloured status lozenge
+ *   { num: 30, unit: "day", tone: "removed" } -> coloured number badge + unit
+ *   { priority: "High" }                   -> coloured priority lozenge
+ *   { bold: "Cassi Owens" }                -> bold text (people, dates...)
  *
- * @returns {{signal: object, reason: Array, action: string, detail: string}[]}
+ * @returns {{signal: object, reason: Array, next: Array}[]}
  */
 const buildInsights = (row) => {
   const { issue, signals: hits } = row;
   const owner = issue.fields.assignee ? issue.fields.assignee.displayName : null;
+  const status = issue.fields.status || {};
+  const statusPart = {
+    status: status.name || "Unknown",
+    category: status.statusCategory ? status.statusCategory.key : "new",
+  };
   const insights = [];
 
   hits.forEach((signal) => {
@@ -288,54 +300,53 @@ const buildInsights = (row) => {
           row.blockers.forEach((b) => {
             insights.push({
               signal,
-              reason: ["Blocked by ", { bold: b.key }, ", which is ", { bold: b.status }],
-              action: `Unblock ${b.key}`,
-              detail: b.assignee
-                ? `Ask ${b.assignee} when ${b.summary} will be done.`
-                : `${b.summary} has no owner. Assign it first.`,
+              reason: ["Blocked by", { issueKey: b.key }, b.summary, { status: b.status, category: b.statusCategory }],
+              next: b.assignee
+                ? ["Unblock", { issueKey: b.key }, "by asking", { bold: b.assignee }, "when it will be done"]
+                : ["Unblock", { issueKey: b.key }, "which has", { bold: "no owner" }, "so assign it first"],
             });
           });
         } else {
           insights.push({
             signal,
             reason: ["Blocked by a linked issue"],
-            action: "Check the blocker",
-            detail: "Agree who resolves the linked issue.",
+            next: ["Agree who resolves the linked issue"],
           });
         }
         break;
-      case "overdue": {
-        const late = plural(Math.max(1, daysSince(issue.fields.duedate)), "day");
+      case "overdue":
         insights.push({
           signal,
-          reason: [{ bold: late }, " overdue (due ", { bold: shortDate(issue.fields.duedate) }, ")"],
-          action: "Set a new date",
-          detail: owner ? `Agree a new date or smaller scope with ${owner}.` : "Pick an owner first, then a realistic date.",
+          reason: [
+            { num: Math.max(1, daysSince(issue.fields.duedate)), unit: "day", tone: "removed" },
+            "overdue, due",
+            { bold: shortDate(issue.fields.duedate) },
+          ],
+          next: owner
+            ? ["Set a new date or smaller scope with", { bold: owner }]
+            : ["Pick an owner, then a realistic new date"],
         });
         break;
-      }
       case "stale": {
         const idle = daysSince(issue.fields.updated);
         insights.push({
           signal,
           reason: idle === 0
-            ? ["In progress, last update ", { bold: "today" }]
-            : ["No update for ", { bold: plural(idle, "day") }],
-          action: owner ? `Check in with ${owner}` : "Find a driver",
-          detail: owner ? "Ask what is slowing it down." : "Assign it or move it back to To Do.",
+            ? ["Last update", { bold: "today" }, "while", statusPart]
+            : ["No update for", { num: idle, unit: "day", tone: "primary" }, "while", statusPart],
+          next: owner
+            ? ["Check in with", { bold: owner }, "and ask what is slowing it down"]
+            : ["Assign a driver or move it back to To Do"],
         });
         break;
       }
-      case "orphan": {
-        const priority = issue.fields.priority ? issue.fields.priority.name : "High";
+      case "orphan":
         insights.push({
           signal,
-          reason: [{ bold: priority }, " priority, ", { bold: "no owner" }],
-          action: "Assign an owner",
-          detail: "High priority work needs someone responsible today.",
+          reason: [{ priority: issue.fields.priority ? issue.fields.priority.name : "High" }, "priority and", { bold: "no owner" }],
+          next: ["Assign an owner today"],
         });
         break;
-      }
       default:
         break;
     }
@@ -344,13 +355,56 @@ const buildInsights = (row) => {
   return insights;
 };
 
-/** Render text "parts" (see buildInsights) with the bold parts highlighted. */
-const RichText = ({ parts }) => (
-  <Text>
-    {parts.map((part, i) =>
-      typeof part === "string" ? part : <Strong key={i}>{part.bold}</Strong>
-    )}
-  </Text>
+/** Jira status category -> Lozenge colour (grey To Do, blue In Progress, green Done). */
+const STATUS_APPEARANCE = { new: "default", indeterminate: "inprogress", done: "success" };
+
+/**
+ * Render a list of text "parts" (see buildInsights) as one wrapping line,
+ * highlighting every specific value with the right component.
+ */
+const RichText = ({ parts, siteUrl }) => (
+  <Inline space="space.050" shouldWrap alignBlock="center">
+    {parts.map((part, i) => {
+      if (typeof part === "string") {
+        return <Text key={i}>{part}</Text>;
+      }
+      if (part.issueKey) {
+        return (
+          <Link key={i} href={`${siteUrl}/browse/${part.issueKey}`} openNewTab>
+            <Strong>{part.issueKey}</Strong>
+          </Link>
+        );
+      }
+      if (part.status) {
+        return (
+          <Lozenge key={i} appearance={STATUS_APPEARANCE[part.category] || "default"}>
+            {part.status}
+          </Lozenge>
+        );
+      }
+      if (part.num !== undefined) {
+        return (
+          <Inline key={i} space="space.050" alignBlock="center">
+            <Badge appearance={part.tone || "default"}>{part.num}</Badge>
+            <Text>{part.num === 1 ? part.unit : `${part.unit}s`}</Text>
+          </Inline>
+        );
+      }
+      if (part.priority) {
+        const urgent = ["Highest", "High"].includes(part.priority);
+        return (
+          <Lozenge key={i} appearance={urgent ? "removed" : "default"} isBold={urgent}>
+            {part.priority}
+          </Lozenge>
+        );
+      }
+      return (
+        <Text key={i}>
+          <Strong>{part.bold}</Strong>
+        </Text>
+      );
+    })}
+  </Inline>
 );
 
 /** How many issue cards to show before the "Show all" button. */
@@ -486,33 +540,41 @@ const Radar = ({ config, siteUrl }) => {
     return (
       <Box key={issue.key} xcss={SIGNAL_COLORS[hits[0].key].row}>
         <Stack space="space.100">
-          {/* Title line: issue key (link) and summary */}
-          <Inline space="space.100" shouldWrap alignBlock="center">
-            <Link href={`${siteUrl}/browse/${issue.key}`} openNewTab>
-              <Strong>{issue.key}</Strong>
-            </Link>
-            <Text>
-              <Strong>{issue.fields.summary}</Strong>
-            </Text>
-          </Inline>
+          {/* Title line: issue key (link), summary and its current stage */}
+          <RichText
+            siteUrl={siteUrl}
+            parts={[
+              { issueKey: issue.key },
+              { bold: issue.fields.summary },
+              {
+                status: issue.fields.status ? issue.fields.status.name : "Unknown",
+                category: issue.fields.status && issue.fields.status.statusCategory
+                  ? issue.fields.status.statusCategory.key
+                  : "new",
+              },
+            ]}
+          />
 
-          {/* Why: one line per problem, with the specific facts in bold */}
+          {/* Why: problem label + the specific facts, highlighted */}
           {insights.map((insight, i) => (
             <Inline key={`why-${i}`} space="space.100" shouldWrap alignBlock="center">
               <Lozenge appearance={SIGNAL_COLORS[insight.signal.key].lozenge} isBold>
                 {insight.signal.label}
               </Lozenge>
-              <RichText parts={insight.reason} />
+              <RichText siteUrl={siteUrl} parts={insight.reason} />
             </Inline>
           ))}
 
-          {/* Next step: bold action + short explanation */}
+          {/* Next step, with names and issue keys highlighted */}
           {insights.map((insight, i) => (
-            <RichText key={`next-${i}`} parts={[{ bold: `Next: ${insight.action}.` }, ` ${insight.detail}`]} />
+            <RichText key={`next-${i}`} siteUrl={siteUrl} parts={[{ bold: "Next:" }, ...insight.next]} />
           ))}
 
           {/* Meta line */}
-          <RichText parts={["Owner: ", { bold: owner }, ` · Updated ${daysAgo(issue.fields.updated)}`]} />
+          <RichText
+            siteUrl={siteUrl}
+            parts={["Owner", { bold: owner }, "· Updated", { bold: daysAgo(issue.fields.updated) }]}
+          />
         </Stack>
       </Box>
     );
