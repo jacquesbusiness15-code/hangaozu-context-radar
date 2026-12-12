@@ -44,6 +44,7 @@ import ForgeReconciler, {
   Text,
   Textfield,
   useProductContext,
+  xcss,
 } from "@forge/react";
 import { requestJira, view } from "@forge/bridge";
 
@@ -62,9 +63,25 @@ const MAX_RESULTS_PER_SIGNAL = 50;
 const ISSUE_FIELDS = ["summary", "status", "assignee", "priority", "updated", "duedate", "issuelinks"];
 
 /**
+ * One colour scheme per signal, used EVERYWHERE the signal appears so the
+ * summary lozenges, the pie chart slices and the table rows always match:
+ *   - lozenge:  the UI Kit Lozenge appearance (always rendered bold)
+ *   - chart:    the hex colour of the bold lozenge, passed to the pie chart
+ *   - row:      a light background (design token) for table rows
+ *
+ * xcss() styles must be created once at module level, not inside components.
+ */
+const SIGNAL_COLORS = {
+  blocked: { lozenge: "removed", chart: "#C9372C", row: xcss({ backgroundColor: "color.background.danger", padding: "space.100", borderRadius: "border.radius" }) },
+  overdue: { lozenge: "moved", chart: "#F5CD47", row: xcss({ backgroundColor: "color.background.warning", padding: "space.100", borderRadius: "border.radius" }) },
+  stale: { lozenge: "inprogress", chart: "#0C66E4", row: xcss({ backgroundColor: "color.background.information", padding: "space.100", borderRadius: "border.radius" }) },
+  orphan: { lozenge: "new", chart: "#6E5DC6", row: xcss({ backgroundColor: "color.background.discovery", padding: "space.100", borderRadius: "border.radius" }) },
+};
+
+/**
  * The "signals" the radar looks for. Each signal is a JQL fragment that is
  * combined with the chosen project. `reason` is the human explanation shown
- * next to each issue, and `appearance` is the Lozenge colour.
+ * next to each issue. Colours live in SIGNAL_COLORS.
  *
  * Every JQL here uses only built-in Jira fields/functions so it works on any
  * Jira Cloud site without custom setup.
@@ -73,7 +90,6 @@ const buildSignals = (staleDays) => [
   {
     key: "blocked",
     label: "Blocked",
-    appearance: "removed",
     // "is blocked by" is the inward name of Jira's default "Blocks" link type.
     jql: 'issueLinkType = "is blocked by" AND resolution = EMPTY',
     reason: "Waiting on another issue that blocks it",
@@ -81,14 +97,12 @@ const buildSignals = (staleDays) => [
   {
     key: "overdue",
     label: "Overdue",
-    appearance: "moved",
     jql: "duedate < startOfDay() AND resolution = EMPTY",
     reason: "Due date has passed and it is still open",
   },
   {
     key: "stale",
     label: "Stale",
-    appearance: "inprogress",
     // A threshold of 0 flags ALL in-progress work at once (useful for demos
     // and for teams that review every open item daily).
     jql: staleDays > 0
@@ -101,7 +115,6 @@ const buildSignals = (staleDays) => [
   {
     key: "orphan",
     label: "Unowned",
-    appearance: "new",
     // priority IN (Highest, High) uses Jira's default priority scheme names.
     jql: "assignee IS EMPTY AND priority IN (Highest, High) AND resolution = EMPTY",
     reason: "High priority but nobody is assigned",
@@ -251,7 +264,10 @@ const attachBlockers = async (rows) => {
  * This is the "context at the right moment" part: not only WHAT is wrong,
  * but WHAT TO DO and WHO TO TALK TO.
  *
- * @returns {string[]} one suggestion per matched signal, most urgent first
+ * Each step has a short bold `action` and a plain-text `detail`, which keeps
+ * the table easy to scan.
+ *
+ * @returns {{action: string, detail: string}[]} one step per signal, most urgent first
  */
 const buildNextSteps = (row) => {
   const { issue, signals: hits } = row;
@@ -263,35 +279,37 @@ const buildNextSteps = (row) => {
       case "blocked":
         if (row.blockers && row.blockers.length > 0) {
           row.blockers.forEach((b) => {
-            steps.push(
-              b.assignee
-                ? `Unblock first: ${b.key} "${b.summary}" is ${b.status}. Ask ${b.assignee} for an ETA.`
-                : `Unblock first: ${b.key} "${b.summary}" is ${b.status} and has no owner. Assign it.`
-            );
+            steps.push({
+              action: `Unblock ${b.key}`,
+              detail: b.assignee
+                ? `${b.summary} is ${b.status}. Ask ${b.assignee} when it will be done.`
+                : `${b.summary} is ${b.status} and has no owner. Assign it.`,
+            });
           });
         } else {
-          steps.push("Check the linked blocker and agree who resolves it.");
+          steps.push({ action: "Check the blocker", detail: "Agree who resolves the linked issue." });
         }
         break;
       case "overdue": {
         const lateDays = Math.floor((Date.now() - new Date(issue.fields.duedate).getTime()) / 86400000);
         const late = lateDays <= 1 ? "1 day" : `${lateDays} days`;
-        steps.push(
-          owner
-            ? `${late} late. Agree a new date or cut scope with ${owner}.`
-            : `${late} late and unassigned. Pick an owner and a realistic new date.`
-        );
+        steps.push({
+          action: "Set a new date",
+          detail: owner
+            ? `${late} late. Agree a new date or smaller scope with ${owner}.`
+            : `${late} late and nobody owns it. Pick an owner first.`,
+        });
         break;
       }
       case "stale":
         steps.push(
           owner
-            ? `Check in with ${owner}: last update was ${daysAgo(issue.fields.updated)}.`
-            : `Nobody is driving this. Assign it or move it back to To Do.`
+            ? { action: `Check in with ${owner}`, detail: `Last update was ${daysAgo(issue.fields.updated)}.` }
+            : { action: "Find a driver", detail: "Nobody is assigned. Assign it or move it back to To Do." }
         );
         break;
       case "orphan":
-        steps.push(`Assign an owner today: open ${issue.key} and set the assignee.`);
+        steps.push({ action: "Assign an owner", detail: "High priority work needs someone responsible today." });
         break;
       default:
         break;
@@ -428,50 +446,67 @@ const Radar = ({ config, siteUrl }) => {
   };
   const tableRows = rows.map((row) => {
     const { issue, signals: hits } = row;
+    // Signals are matched in order of severity (blocked, overdue, stale,
+    // unowned), so hits[0] is the most serious problem. Its colour paints the row.
+    const rowStyle = SIGNAL_COLORS[hits[0].key].row;
+
+    // UI Kit's DynamicTable cannot colour a whole row, so we wrap every
+    // cell's content in a coloured Box instead. Same colour on every cell
+    // reads as a coloured row.
+    const cell = (key, children) => ({
+      key,
+      content: <Box xcss={rowStyle}>{children}</Box>,
+    });
+
     return {
-    key: issue.key,
-    cells: [
-      {
-        key: "issue",
-        content: (
+      key: issue.key,
+      cells: [
+        cell(
+          "issue",
           <Stack space="space.050">
             <Link href={`${siteUrl}/browse/${issue.key}`} openNewTab>
-              {issue.key}
+              <Strong>{issue.key}</Strong>
             </Link>
-            <Text>{issue.fields.summary}</Text>
+            <Text>
+              <Strong>{issue.fields.summary}</Strong>
+            </Text>
           </Stack>
         ),
-      },
-      {
-        key: "why",
-        content: (
-          <Stack space="space.050">
+        cell(
+          "why",
+          <Stack space="space.100">
             {hits.map((s) => (
-              <Inline key={s.key} space="space.050" alignBlock="center">
-                <Lozenge appearance={s.appearance}>{s.label}</Lozenge>
+              <Stack key={s.key} space="space.025">
+                <Box>
+                  <Lozenge appearance={SIGNAL_COLORS[s.key].lozenge} isBold>
+                    {s.label}
+                  </Lozenge>
+                </Box>
                 <Text>{s.reason}</Text>
-              </Inline>
+              </Stack>
             ))}
           </Stack>
         ),
-      },
-      {
-        key: "owner",
-        content: <Text>{issue.fields.assignee ? issue.fields.assignee.displayName : "Unassigned"}</Text>,
-      },
-      {
-        key: "next",
-        content: (
-          <Stack space="space.050">
+        cell(
+          "owner",
+          <Text>{issue.fields.assignee ? issue.fields.assignee.displayName : "Unassigned"}</Text>
+        ),
+        cell(
+          "next",
+          <Stack space="space.100">
             {buildNextSteps(row).map((step) => (
-              <Text key={step}>→ {step}</Text>
+              <Stack key={step.action + step.detail} space="space.025">
+                <Text>
+                  <Strong>{step.action}</Strong>
+                </Text>
+                <Text>{step.detail}</Text>
+              </Stack>
             ))}
           </Stack>
         ),
-      },
-      { key: "updated", content: <Text>{daysAgo(issue.fields.updated)}</Text> },
-    ],
-  };
+        cell("updated", <Text>{daysAgo(issue.fields.updated)}</Text>),
+      ],
+    };
   });
 
   return (
@@ -489,7 +524,7 @@ const Radar = ({ config, siteUrl }) => {
       <Inline space="space.100" shouldWrap>
         {signals.map((s) => (
           <Box key={s.key}>
-            <Lozenge appearance={s.appearance} isBold={counts[s.key] > 0}>
+            <Lozenge appearance={SIGNAL_COLORS[s.key].lozenge} isBold>
               {s.label}: {counts[s.key]}
             </Lozenge>
           </Box>
@@ -510,6 +545,8 @@ const Radar = ({ config, siteUrl }) => {
           colorAccessor="signal"
           labelAccessor="signal"
           valueAccessor="count"
+          // Map each slice to the same colour as its lozenge.
+          colorPalette={signals.map((s) => ({ key: s.label, value: SIGNAL_COLORS[s.key].chart }))}
           // One issue can match several signals, so it is counted once per
           // signal here. The chart shows PROBLEMS, while the heading counts ISSUES.
           title="Problems by type (a task can count more than once)"
