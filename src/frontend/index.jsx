@@ -510,7 +510,9 @@ const Radar = ({ config, siteUrl }) => {
           colorAccessor="signal"
           labelAccessor="signal"
           valueAccessor="count"
-          title="Where the risk is"
+          // One issue can match several signals, so it is counted once per
+          // signal here. The chart shows PROBLEMS, while the heading counts ISSUES.
+          title="Problems by type (a task can count more than once)"
         />
       )}
 
