@@ -24,7 +24,6 @@ import React, { useEffect, useState } from "react";
 import ForgeReconciler, {
   Box,
   Button,
-  DynamicTable,
   EmptyState,
   FormFooter,
   FormSection,
@@ -67,21 +66,21 @@ const ISSUE_FIELDS = ["summary", "status", "assignee", "priority", "updated", "d
  * summary lozenges, the pie chart slices and the table rows always match:
  *   - lozenge:  the UI Kit Lozenge appearance (always rendered bold)
  *   - chart:    the hex colour of the bold lozenge, passed to the pie chart
- *   - row:      a light background (design token) for table rows
+ *   - row:      a light background (design token) for the issue cards
  *
  * xcss() styles must be created once at module level, not inside components.
  */
 const SIGNAL_COLORS = {
-  blocked: { lozenge: "removed", chart: "#C9372C", row: xcss({ backgroundColor: "color.background.danger", padding: "space.100", borderRadius: "border.radius" }) },
-  overdue: { lozenge: "moved", chart: "#F5CD47", row: xcss({ backgroundColor: "color.background.warning", padding: "space.100", borderRadius: "border.radius" }) },
-  stale: { lozenge: "inprogress", chart: "#0C66E4", row: xcss({ backgroundColor: "color.background.information", padding: "space.100", borderRadius: "border.radius" }) },
-  orphan: { lozenge: "new", chart: "#6E5DC6", row: xcss({ backgroundColor: "color.background.discovery", padding: "space.100", borderRadius: "border.radius" }) },
+  blocked: { lozenge: "removed", chart: "#C9372C", row: xcss({ backgroundColor: "color.background.danger", padding: "space.150", borderRadius: "border.radius" }) },
+  overdue: { lozenge: "moved", chart: "#F5CD47", row: xcss({ backgroundColor: "color.background.warning", padding: "space.150", borderRadius: "border.radius" }) },
+  stale: { lozenge: "inprogress", chart: "#0C66E4", row: xcss({ backgroundColor: "color.background.information", padding: "space.150", borderRadius: "border.radius" }) },
+  orphan: { lozenge: "new", chart: "#6E5DC6", row: xcss({ backgroundColor: "color.background.discovery", padding: "space.150", borderRadius: "border.radius" }) },
 };
 
 /**
  * The "signals" the radar looks for. Each signal is a JQL fragment that is
- * combined with the chosen project. `reason` is the human explanation shown
- * next to each issue. Colours live in SIGNAL_COLORS.
+ * combined with the chosen project. Specific, per-issue explanations
+ * are built in buildInsights(). Colours live in SIGNAL_COLORS.
  *
  * Every JQL here uses only built-in Jira fields/functions so it works on any
  * Jira Cloud site without custom setup.
@@ -92,13 +91,11 @@ const buildSignals = (staleDays) => [
     label: "Blocked",
     // "is blocked by" is the inward name of Jira's default "Blocks" link type.
     jql: 'issueLinkType = "is blocked by" AND resolution = EMPTY',
-    reason: "Waiting on another issue that blocks it",
   },
   {
     key: "overdue",
     label: "Overdue",
     jql: "duedate < startOfDay() AND resolution = EMPTY",
-    reason: "Due date has passed and it is still open",
   },
   {
     key: "stale",
@@ -108,16 +105,12 @@ const buildSignals = (staleDays) => [
     jql: staleDays > 0
       ? `statusCategory = "In Progress" AND updated <= -${staleDays}d`
       : 'statusCategory = "In Progress"',
-    reason: staleDays > 0
-      ? `In progress but untouched for ${staleDays}+ days`
-      : "In progress (stale threshold is 0 days)",
   },
   {
     key: "orphan",
     label: "Unowned",
     // priority IN (Highest, High) uses Jira's default priority scheme names.
     jql: "assignee IS EMPTY AND priority IN (Highest, High) AND resolution = EMPTY",
-    reason: "High priority but nobody is assigned",
   },
 ];
 
@@ -259,65 +252,109 @@ const attachBlockers = async (rows) => {
   });
 };
 
+/** Whole days between an ISO date and now (never negative). */
+const daysSince = (isoDate) =>
+  Math.max(0, Math.floor((Date.now() - new Date(isoDate).getTime()) / 86400000));
+
+/** "1 day" / "5 days" */
+const plural = (n, word) => `${n} ${word}${n === 1 ? "" : "s"}`;
+
+/** "Nov 12" style short date. */
+const shortDate = (isoDate) =>
+  new Date(isoDate).toLocaleDateString("en-US", { month: "short", day: "numeric", timeZone: "UTC" });
+
 /**
- * Turn the signals an issue matched into concrete, human "next step" advice.
+ * Turn the signals an issue matched into SPECIFIC, short insights.
  * This is the "context at the right moment" part: not only WHAT is wrong,
- * but WHAT TO DO and WHO TO TALK TO.
+ * but the exact facts (which issue blocks it, how many days late...) and
+ * WHAT TO DO / WHO TO TALK TO.
  *
- * Each step has a short bold `action` and a plain-text `detail`, which keeps
- * the table easy to scan.
+ * Text is returned as "parts": plain strings, or { bold: "..." } for the
+ * specific values that should stand out. The UI renders bold parts with
+ * <Strong>, so the important facts are easy to spot.
  *
- * @returns {{action: string, detail: string}[]} one step per signal, most urgent first
+ * @returns {{signal: object, reason: Array, action: string, detail: string}[]}
  */
-const buildNextSteps = (row) => {
+const buildInsights = (row) => {
   const { issue, signals: hits } = row;
   const owner = issue.fields.assignee ? issue.fields.assignee.displayName : null;
-  const steps = [];
+  const insights = [];
 
   hits.forEach((signal) => {
     switch (signal.key) {
       case "blocked":
         if (row.blockers && row.blockers.length > 0) {
+          // One insight per blocking issue, each naming the exact blocker.
           row.blockers.forEach((b) => {
-            steps.push({
+            insights.push({
+              signal,
+              reason: ["Blocked by ", { bold: b.key }, ", which is ", { bold: b.status }],
               action: `Unblock ${b.key}`,
               detail: b.assignee
-                ? `${b.summary} is ${b.status}. Ask ${b.assignee} when it will be done.`
-                : `${b.summary} is ${b.status} and has no owner. Assign it.`,
+                ? `Ask ${b.assignee} when ${b.summary} will be done.`
+                : `${b.summary} has no owner. Assign it first.`,
             });
           });
         } else {
-          steps.push({ action: "Check the blocker", detail: "Agree who resolves the linked issue." });
+          insights.push({
+            signal,
+            reason: ["Blocked by a linked issue"],
+            action: "Check the blocker",
+            detail: "Agree who resolves the linked issue.",
+          });
         }
         break;
       case "overdue": {
-        const lateDays = Math.floor((Date.now() - new Date(issue.fields.duedate).getTime()) / 86400000);
-        const late = lateDays <= 1 ? "1 day" : `${lateDays} days`;
-        steps.push({
+        const late = plural(Math.max(1, daysSince(issue.fields.duedate)), "day");
+        insights.push({
+          signal,
+          reason: [{ bold: late }, " overdue (due ", { bold: shortDate(issue.fields.duedate) }, ")"],
           action: "Set a new date",
-          detail: owner
-            ? `${late} late. Agree a new date or smaller scope with ${owner}.`
-            : `${late} late and nobody owns it. Pick an owner first.`,
+          detail: owner ? `Agree a new date or smaller scope with ${owner}.` : "Pick an owner first, then a realistic date.",
         });
         break;
       }
-      case "stale":
-        steps.push(
-          owner
-            ? { action: `Check in with ${owner}`, detail: `Last update was ${daysAgo(issue.fields.updated)}.` }
-            : { action: "Find a driver", detail: "Nobody is assigned. Assign it or move it back to To Do." }
-        );
+      case "stale": {
+        const idle = daysSince(issue.fields.updated);
+        insights.push({
+          signal,
+          reason: idle === 0
+            ? ["In progress, last update ", { bold: "today" }]
+            : ["No update for ", { bold: plural(idle, "day") }],
+          action: owner ? `Check in with ${owner}` : "Find a driver",
+          detail: owner ? "Ask what is slowing it down." : "Assign it or move it back to To Do.",
+        });
         break;
-      case "orphan":
-        steps.push({ action: "Assign an owner", detail: "High priority work needs someone responsible today." });
+      }
+      case "orphan": {
+        const priority = issue.fields.priority ? issue.fields.priority.name : "High";
+        insights.push({
+          signal,
+          reason: [{ bold: priority }, " priority, ", { bold: "no owner" }],
+          action: "Assign an owner",
+          detail: "High priority work needs someone responsible today.",
+        });
         break;
+      }
       default:
         break;
     }
   });
 
-  return steps;
+  return insights;
 };
+
+/** Render text "parts" (see buildInsights) with the bold parts highlighted. */
+const RichText = ({ parts }) => (
+  <Text>
+    {parts.map((part, i) =>
+      typeof part === "string" ? part : <Strong key={i}>{part.bold}</Strong>
+    )}
+  </Text>
+);
+
+/** How many issue cards to show before the "Show all" button. */
+const CARDS_SHOWN_AT_FIRST = 10;
 
 /* -------------------------------------------------------------------------- */
 /*  Small formatting helpers                                                  */
@@ -401,6 +438,8 @@ const Radar = ({ config, siteUrl }) => {
   const [state, setState] = useState({ loading: true, data: null, error: null });
   // Changing this number re-runs the effect below = a manual "Refresh".
   const [refreshToken, setRefreshToken] = useState(0);
+  // Whether to show every card or only the first CARDS_SHOWN_AT_FIRST.
+  const [showAll, setShowAll] = useState(false);
 
   useEffect(() => {
     setState({ loading: true, data: null, error: null });
@@ -434,79 +473,49 @@ const Radar = ({ config, siteUrl }) => {
     .filter((s) => counts[s.key] > 0)
     .map((s) => ({ signal: s.label, count: counts[s.key] }));
 
-  // DynamicTable needs a header definition and rows of cells.
-  const head = {
-    cells: [
-      { key: "issue", content: "Issue" },
-      { key: "why", content: "Why it needs attention" },
-      { key: "owner", content: "Owner" },
-      { key: "next", content: "Suggested next step" },
-      { key: "updated", content: "Last update" },
-    ],
-  };
-  const tableRows = rows.map((row) => {
+  // One card per issue. Cards stack vertically, so they stay readable even
+  // when the gadget is narrow (a wide table would squash its columns).
+  const visibleRows = showAll ? rows : rows.slice(0, CARDS_SHOWN_AT_FIRST);
+  const cards = visibleRows.map((row) => {
     const { issue, signals: hits } = row;
+    const insights = buildInsights(row);
+    const owner = issue.fields.assignee ? issue.fields.assignee.displayName : "Unassigned";
+
     // Signals are matched in order of severity (blocked, overdue, stale,
-    // unowned), so hits[0] is the most serious problem. Its colour paints the row.
-    const rowStyle = SIGNAL_COLORS[hits[0].key].row;
-
-    // UI Kit's DynamicTable cannot colour a whole row, so we wrap every
-    // cell's content in a coloured Box instead. Same colour on every cell
-    // reads as a coloured row.
-    const cell = (key, children) => ({
-      key,
-      content: <Box xcss={rowStyle}>{children}</Box>,
-    });
-
-    return {
-      key: issue.key,
-      cells: [
-        cell(
-          "issue",
-          <Stack space="space.050">
+    // unowned), so hits[0] is the most serious problem. Its colour paints the card.
+    return (
+      <Box key={issue.key} xcss={SIGNAL_COLORS[hits[0].key].row}>
+        <Stack space="space.100">
+          {/* Title line: issue key (link) and summary */}
+          <Inline space="space.100" shouldWrap alignBlock="center">
             <Link href={`${siteUrl}/browse/${issue.key}`} openNewTab>
               <Strong>{issue.key}</Strong>
             </Link>
             <Text>
               <Strong>{issue.fields.summary}</Strong>
             </Text>
-          </Stack>
-        ),
-        cell(
-          "why",
-          <Stack space="space.100">
-            {hits.map((s) => (
-              <Stack key={s.key} space="space.025">
-                <Box>
-                  <Lozenge appearance={SIGNAL_COLORS[s.key].lozenge} isBold>
-                    {s.label}
-                  </Lozenge>
-                </Box>
-                <Text>{s.reason}</Text>
-              </Stack>
-            ))}
-          </Stack>
-        ),
-        cell(
-          "owner",
-          <Text>{issue.fields.assignee ? issue.fields.assignee.displayName : "Unassigned"}</Text>
-        ),
-        cell(
-          "next",
-          <Stack space="space.100">
-            {buildNextSteps(row).map((step) => (
-              <Stack key={step.action + step.detail} space="space.025">
-                <Text>
-                  <Strong>{step.action}</Strong>
-                </Text>
-                <Text>{step.detail}</Text>
-              </Stack>
-            ))}
-          </Stack>
-        ),
-        cell("updated", <Text>{daysAgo(issue.fields.updated)}</Text>),
-      ],
-    };
+          </Inline>
+
+          {/* Why: one line per problem, with the specific facts in bold */}
+          {insights.map((insight, i) => (
+            <Inline key={`why-${i}`} space="space.100" shouldWrap alignBlock="center">
+              <Lozenge appearance={SIGNAL_COLORS[insight.signal.key].lozenge} isBold>
+                {insight.signal.label}
+              </Lozenge>
+              <RichText parts={insight.reason} />
+            </Inline>
+          ))}
+
+          {/* Next step: bold action + short explanation */}
+          {insights.map((insight, i) => (
+            <RichText key={`next-${i}`} parts={[{ bold: `Next: ${insight.action}.` }, ` ${insight.detail}`]} />
+          ))}
+
+          {/* Meta line */}
+          <RichText parts={["Owner: ", { bold: owner }, ` · Updated ${daysAgo(issue.fields.updated)}`]} />
+        </Stack>
+      </Box>
+    );
   });
 
   return (
@@ -553,7 +562,13 @@ const Radar = ({ config, siteUrl }) => {
         />
       )}
 
-      <DynamicTable head={head} rows={tableRows} rowsPerPage={10} />
+      <Stack space="space.100">{cards}</Stack>
+
+      {rows.length > CARDS_SHOWN_AT_FIRST && (
+        <Button appearance="subtle" onClick={() => setShowAll(!showAll)}>
+          {showAll ? "Show fewer" : `Show all ${rows.length}`}
+        </Button>
+      )}
 
       <Text>
         <Strong>Tip:</Strong> start with issues that show more than one signal. They are the most at risk.
