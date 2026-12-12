@@ -274,9 +274,9 @@ const shortDate = (isoDate) =>
  * Each line is a list of "parts" that <RichText> renders as ONE sentence
  * (so everything stays aligned), with the specific values highlighted:
  *   "plain text"                                 -> normal text
- *   { hl: "30 days overdue", color: "color.text.danger" } -> bold coloured phrase
+ *   { hl: "30 days overdue" }                     -> bold phrase
  *   { issueKey: "DEMO-5", label: "Design mockups" }       -> bold link to the issue
- *   { status: "To Do", category: "new" }                  -> bold, coloured by stage
+ *   { status: "To Do", category: "new" }                  -> bold stage name
  *
  * @returns {{signal: object, reason: Array, next: Array}[]}
  */
@@ -366,13 +366,14 @@ const buildInsights = (row) => {
   return insights;
 };
 
-/** Jira status category -> text colour (grey To Do, blue In Progress, green Done). */
-const STATUS_COLOR = { new: "color.text.subtle", indeterminate: "color.text.information", done: "color.text.success" };
-
 /**
  * Render a list of parts (see buildInsights) as ONE sentence.
- * Using nested <Text> (instead of separate boxes) keeps every word on the
- * same baseline, so lines wrap and align like normal text.
+ *
+ * Only inline markup (<Strong> and <Link>) is used inside the <Text>.
+ * Nested <Text> elements (needed for coloured words) are rendered by UI Kit
+ * as separate elements that do not share the sentence's baseline, which
+ * breaks alignment when lines wrap. Bold keeps every word on one baseline.
+ * Colour is still conveyed by the signal lozenge and the card background.
  */
 const RichText = ({ parts, siteUrl }) => (
   <Text>
@@ -391,21 +392,9 @@ const RichText = ({ parts, siteUrl }) => (
           </React.Fragment>
         );
       }
-      if (part.status) {
-        return (
-          <React.Fragment key={i}>
-            <Text weight="bold" color={STATUS_COLOR[part.category] || "color.text.subtle"}>
-              {part.status}
-            </Text>
-            {space}
-          </React.Fragment>
-        );
-      }
       return (
         <React.Fragment key={i}>
-          <Text weight="bold" color={part.color || "color.text"}>
-            {part.hl}
-          </Text>
+          <Strong>{part.status || part.hl}</Strong>
           {space}
         </React.Fragment>
       );
@@ -562,7 +551,7 @@ const Radar = ({ config, siteUrl }) => {
 
           {/* Why: problem label + the specific facts, highlighted */}
           {insights.map((insight, i) => (
-            <Inline key={`why-${i}`} space="space.100" shouldWrap alignBlock="center">
+            <Inline key={`why-${i}`} space="space.100" alignBlock="start">
               <Lozenge appearance={SIGNAL_COLORS[insight.signal.key].lozenge} isBold>
                 {insight.signal.label}
               </Lozenge>
