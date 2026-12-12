@@ -89,8 +89,14 @@ const buildSignals = (staleDays) => [
     key: "stale",
     label: "Stale",
     appearance: "inprogress",
-    jql: `statusCategory = "In Progress" AND updated <= -${staleDays}d`,
-    reason: `In progress but untouched for ${staleDays}+ days`,
+    // A threshold of 0 flags ALL in-progress work at once (useful for demos
+    // and for teams that review every open item daily).
+    jql: staleDays > 0
+      ? `statusCategory = "In Progress" AND updated <= -${staleDays}d`
+      : 'statusCategory = "In Progress"',
+    reason: staleDays > 0
+      ? `In progress but untouched for ${staleDays}+ days`
+      : "In progress (stale threshold is 0 days)",
   },
   {
     key: "orphan",
@@ -320,7 +326,7 @@ const Edit = ({ initialConfig }) => {
   const [projects, setProjects] = useState(null);
   const [loadError, setLoadError] = useState(null);
   const [projectKey, setProjectKey] = useState(initialConfig.projectKey || null);
-  const [staleDays, setStaleDays] = useState(String(initialConfig.staleDays || DEFAULT_STALE_DAYS));
+  const [staleDays, setStaleDays] = useState(String(initialConfig.staleDays ?? DEFAULT_STALE_DAYS));
 
   // Load the project list once, when the form first appears.
   useEffect(() => {
@@ -328,7 +334,7 @@ const Edit = ({ initialConfig }) => {
   }, []);
 
   const staleDaysNumber = parseInt(staleDays, 10);
-  const isValid = Boolean(projectKey) && Number.isInteger(staleDaysNumber) && staleDaysNumber > 0;
+  const isValid = Boolean(projectKey) && Number.isInteger(staleDaysNumber) && staleDaysNumber >= 0;
 
   const save = () => view.submit({ projectKey, staleDays: staleDaysNumber });
 
@@ -358,7 +364,7 @@ const Edit = ({ initialConfig }) => {
           <RequiredAsterisk />
         </Label>
         <Textfield id="staleDays" type="number" value={staleDays} onChange={(e) => setStaleDays(e.target.value)} />
-        <HelperMessage>In-progress issues not updated for this many days are flagged as stale.</HelperMessage>
+        <HelperMessage>In-progress issues not updated for this many days are flagged as stale. Use 0 to flag all in-progress work.</HelperMessage>
       </FormSection>
       <FormFooter>
         <Button appearance="primary" isDisabled={!isValid} onClick={save}>
@@ -380,7 +386,8 @@ const Radar = ({ config, siteUrl }) => {
 
   useEffect(() => {
     setState({ loading: true, data: null, error: null });
-    runRadar(config.projectKey, config.staleDays || DEFAULT_STALE_DAYS)
+    // "??" (not "||") so that a saved value of 0 is respected.
+    runRadar(config.projectKey, config.staleDays ?? DEFAULT_STALE_DAYS)
       .then((data) => setState({ loading: false, data, error: null }))
       .catch((e) => setState({ loading: false, data: null, error: e.message }));
   }, [config.projectKey, config.staleDays, refreshToken]);
