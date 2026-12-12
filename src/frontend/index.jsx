@@ -22,7 +22,6 @@
  */
 import React, { useEffect, useState } from "react";
 import ForgeReconciler, {
-  Badge,
   Box,
   Button,
   EmptyState,
@@ -67,15 +66,16 @@ const ISSUE_FIELDS = ["summary", "status", "assignee", "priority", "updated", "d
  * summary lozenges, the pie chart slices and the table rows always match:
  *   - lozenge:  the UI Kit Lozenge appearance (always rendered bold)
  *   - chart:    the hex colour of the bold lozenge, passed to the pie chart
- *   - row:      a light background (design token) for the issue cards
+ *   - row:      a very light background (design token) for the issue cards
+ *   - text:     the text colour used to highlight this signal's key facts
  *
  * xcss() styles must be created once at module level, not inside components.
  */
 const SIGNAL_COLORS = {
-  blocked: { lozenge: "removed", chart: "#C9372C", row: xcss({ backgroundColor: "color.background.danger", padding: "space.150", borderRadius: "border.radius" }) },
-  overdue: { lozenge: "moved", chart: "#F5CD47", row: xcss({ backgroundColor: "color.background.warning", padding: "space.150", borderRadius: "border.radius" }) },
-  stale: { lozenge: "inprogress", chart: "#0C66E4", row: xcss({ backgroundColor: "color.background.information", padding: "space.150", borderRadius: "border.radius" }) },
-  orphan: { lozenge: "new", chart: "#6E5DC6", row: xcss({ backgroundColor: "color.background.discovery", padding: "space.150", borderRadius: "border.radius" }) },
+  blocked: { text: "color.text.danger", lozenge: "removed", chart: "#C9372C", row: xcss({ backgroundColor: "color.background.accent.red.subtlest", padding: "space.150", borderRadius: "border.radius" }) },
+  overdue: { text: "color.text.warning", lozenge: "moved", chart: "#F5CD47", row: xcss({ backgroundColor: "color.background.accent.yellow.subtlest", padding: "space.150", borderRadius: "border.radius" }) },
+  stale: { text: "color.text.information", lozenge: "inprogress", chart: "#0C66E4", row: xcss({ backgroundColor: "color.background.accent.blue.subtlest", padding: "space.150", borderRadius: "border.radius" }) },
+  orphan: { text: "color.text.discovery", lozenge: "new", chart: "#6E5DC6", row: xcss({ backgroundColor: "color.background.accent.purple.subtlest", padding: "space.150", borderRadius: "border.radius" }) },
 };
 
 /**
@@ -271,14 +271,12 @@ const shortDate = (isoDate) =>
  * but the exact facts (which issue blocks it, how many days late...) and
  * WHAT TO DO / WHO TO TALK TO.
  *
- * Text is returned as a list of "parts". A part is either plain text, or an
- * object describing a specific value, which <RichText> highlights so the
- * important facts jump out:
- *   { issueKey: "DEMO-5" }                 -> bold link to the issue
- *   { status: "To Do", category: "new" }   -> coloured status lozenge
- *   { num: 30, unit: "day", tone: "removed" } -> coloured number badge + unit
- *   { priority: "High" }                   -> coloured priority lozenge
- *   { bold: "Cassi Owens" }                -> bold text (people, dates...)
+ * Each line is a list of "parts" that <RichText> renders as ONE sentence
+ * (so everything stays aligned), with the specific values highlighted:
+ *   "plain text"                                 -> normal text
+ *   { hl: "30 days overdue", color: "color.text.danger" } -> bold coloured phrase
+ *   { issueKey: "DEMO-5", label: "Design mockups" }       -> bold link to the issue
+ *   { status: "To Do", category: "new" }                  -> bold, coloured by stage
  *
  * @returns {{signal: object, reason: Array, next: Array}[]}
  */
@@ -290,9 +288,11 @@ const buildInsights = (row) => {
     status: status.name || "Unknown",
     category: status.statusCategory ? status.statusCategory.key : "new",
   };
+  const person = (name) => ({ hl: name, color: "color.text" });
   const insights = [];
 
   hits.forEach((signal) => {
+    const color = SIGNAL_COLORS[signal.key].text;
     switch (signal.key) {
       case "blocked":
         if (row.blockers && row.blockers.length > 0) {
@@ -300,53 +300,64 @@ const buildInsights = (row) => {
           row.blockers.forEach((b) => {
             insights.push({
               signal,
-              reason: ["Blocked by", { issueKey: b.key }, b.summary, { status: b.status, category: b.statusCategory }],
+              reason: [
+                "Blocked by",
+                { issueKey: b.key, label: b.summary },
+                "which is",
+                { status: b.status, category: b.statusCategory },
+              ],
               next: b.assignee
-                ? ["Unblock", { issueKey: b.key }, "by asking", { bold: b.assignee }, "when it will be done"]
-                : ["Unblock", { issueKey: b.key }, "which has", { bold: "no owner" }, "so assign it first"],
+                ? ["Ask", person(b.assignee), "when", { issueKey: b.key }, "will be done"]
+                : [{ issueKey: b.key }, "has", { hl: "no owner", color }, "so assign it first"],
             });
           });
         } else {
           insights.push({
             signal,
-            reason: ["Blocked by a linked issue"],
+            reason: [{ hl: "Blocked by a linked issue", color }],
             next: ["Agree who resolves the linked issue"],
           });
         }
         break;
-      case "overdue":
+      case "overdue": {
+        const days = Math.max(1, daysSince(issue.fields.duedate));
         insights.push({
           signal,
           reason: [
-            { num: Math.max(1, daysSince(issue.fields.duedate)), unit: "day", tone: "removed" },
-            "overdue, due",
-            { bold: shortDate(issue.fields.duedate) },
+            { hl: `${days} day${days === 1 ? "" : "s"} overdue`, color },
+            "· due",
+            { hl: shortDate(issue.fields.duedate), color: "color.text" },
           ],
           next: owner
-            ? ["Set a new date or smaller scope with", { bold: owner }]
+            ? ["Set a new date or smaller scope with", person(owner)]
             : ["Pick an owner, then a realistic new date"],
         });
         break;
+      }
       case "stale": {
         const idle = daysSince(issue.fields.updated);
         insights.push({
           signal,
-          reason: idle === 0
-            ? ["Last update", { bold: "today" }, "while", statusPart]
-            : ["No update for", { num: idle, unit: "day", tone: "primary" }, "while", statusPart],
+          reason: [
+            { hl: idle === 0 ? "Updated today" : `No update for ${idle} day${idle === 1 ? "" : "s"}`, color },
+            "while",
+            statusPart,
+          ],
           next: owner
-            ? ["Check in with", { bold: owner }, "and ask what is slowing it down"]
+            ? ["Check in with", person(owner), "and ask what is slowing it down"]
             : ["Assign a driver or move it back to To Do"],
         });
         break;
       }
-      case "orphan":
+      case "orphan": {
+        const priority = issue.fields.priority ? issue.fields.priority.name : "High";
         insights.push({
           signal,
-          reason: [{ priority: issue.fields.priority ? issue.fields.priority.name : "High" }, "priority and", { bold: "no owner" }],
+          reason: [{ hl: `${priority} priority`, color: "color.text.danger" }, "with", { hl: "no owner", color }],
           next: ["Assign an owner today"],
         });
         break;
+      }
       default:
         break;
     }
@@ -355,56 +366,51 @@ const buildInsights = (row) => {
   return insights;
 };
 
-/** Jira status category -> Lozenge colour (grey To Do, blue In Progress, green Done). */
-const STATUS_APPEARANCE = { new: "default", indeterminate: "inprogress", done: "success" };
+/** Jira status category -> text colour (grey To Do, blue In Progress, green Done). */
+const STATUS_COLOR = { new: "color.text.subtle", indeterminate: "color.text.information", done: "color.text.success" };
 
 /**
- * Render a list of text "parts" (see buildInsights) as one wrapping line,
- * highlighting every specific value with the right component.
+ * Render a list of parts (see buildInsights) as ONE sentence.
+ * Using nested <Text> (instead of separate boxes) keeps every word on the
+ * same baseline, so lines wrap and align like normal text.
  */
 const RichText = ({ parts, siteUrl }) => (
-  <Inline space="space.050" shouldWrap alignBlock="center">
+  <Text>
     {parts.map((part, i) => {
+      const space = i < parts.length - 1 ? " " : "";
       if (typeof part === "string") {
-        return <Text key={i}>{part}</Text>;
+        return `${part}${space}`;
       }
       if (part.issueKey) {
         return (
-          <Link key={i} href={`${siteUrl}/browse/${part.issueKey}`} openNewTab>
-            <Strong>{part.issueKey}</Strong>
-          </Link>
+          <React.Fragment key={i}>
+            <Link href={`${siteUrl}/browse/${part.issueKey}`} openNewTab>
+              <Strong>{part.label ? `${part.issueKey} ${part.label}` : part.issueKey}</Strong>
+            </Link>
+            {space}
+          </React.Fragment>
         );
       }
       if (part.status) {
         return (
-          <Lozenge key={i} appearance={STATUS_APPEARANCE[part.category] || "default"}>
-            {part.status}
-          </Lozenge>
-        );
-      }
-      if (part.num !== undefined) {
-        return (
-          <Inline key={i} space="space.050" alignBlock="center">
-            <Badge appearance={part.tone || "default"}>{part.num}</Badge>
-            <Text>{part.num === 1 ? part.unit : `${part.unit}s`}</Text>
-          </Inline>
-        );
-      }
-      if (part.priority) {
-        const urgent = ["Highest", "High"].includes(part.priority);
-        return (
-          <Lozenge key={i} appearance={urgent ? "removed" : "default"} isBold={urgent}>
-            {part.priority}
-          </Lozenge>
+          <React.Fragment key={i}>
+            <Text weight="bold" color={STATUS_COLOR[part.category] || "color.text.subtle"}>
+              {part.status}
+            </Text>
+            {space}
+          </React.Fragment>
         );
       }
       return (
-        <Text key={i}>
-          <Strong>{part.bold}</Strong>
-        </Text>
+        <React.Fragment key={i}>
+          <Text weight="bold" color={part.color || "color.text"}>
+            {part.hl}
+          </Text>
+          {space}
+        </React.Fragment>
       );
     })}
-  </Inline>
+  </Text>
 );
 
 /** How many issue cards to show before the "Show all" button. */
@@ -544,8 +550,7 @@ const Radar = ({ config, siteUrl }) => {
           <RichText
             siteUrl={siteUrl}
             parts={[
-              { issueKey: issue.key },
-              { bold: issue.fields.summary },
+              { issueKey: issue.key, label: issue.fields.summary },
               {
                 status: issue.fields.status ? issue.fields.status.name : "Unknown",
                 category: issue.fields.status && issue.fields.status.statusCategory
@@ -567,13 +572,13 @@ const Radar = ({ config, siteUrl }) => {
 
           {/* Next step, with names and issue keys highlighted */}
           {insights.map((insight, i) => (
-            <RichText key={`next-${i}`} siteUrl={siteUrl} parts={[{ bold: "Next:" }, ...insight.next]} />
+            <RichText key={`next-${i}`} siteUrl={siteUrl} parts={[{ hl: "Next:", color: "color.text" }, ...insight.next]} />
           ))}
 
           {/* Meta line */}
           <RichText
             siteUrl={siteUrl}
-            parts={["Owner", { bold: owner }, "· Updated", { bold: daysAgo(issue.fields.updated) }]}
+            parts={["Owner:", { hl: owner, color: "color.text" }, "· Updated", { hl: daysAgo(issue.fields.updated), color: "color.text" }]}
           />
         </Stack>
       </Box>
